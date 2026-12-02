@@ -70,45 +70,71 @@ jobs:
             exit 0
           fi
 
+          # 已知可自动化解的冲突只有三类，其余一律失败交人工：
+          #   ① app/build.gradle.kts 的 versionCode/versionName —— fork 有自己的发布序列
+          #      （235→238 / 2.38.5→2.38.8），上游从同一基线继续写（235 / 2.38.5），
+          #      两边必然撞同一行。语义上不冲突：fork 的版本号代表 fork 的发版序列，
+          #      保留 fork 侧。脚本会逐块校验 ours/theirs 除了版本号/注释/空行没有别的内容，
+          #      混进依赖或 SDK 版本就判不可化解（宁严勿宽，绝不吃掉上游的真实改动）。
+          #   ② UpdateSource.kt —— 取上游内容再把仓库地址改回 fork。
+          #   ③ .github/workflows/** —— 取 fork 版本（该目录下面本来就要整块回退）。
+          GRADLE=app/build.gradle.kts
           if git merge --no-ff --no-edit upstream/main; then
             echo "merged=true" >> "$GITHUB_OUTPUT"
           else
             CONFLICTS="$(git diff --name-only --diff-filter=U)"
             echo "冲突文件：${CONFLICTS}"
             BASE_SHA_EARLY="${{ steps.base.outputs.sha }}"
-            # 冲突全落在 .github/workflows 时，一律取 fork 的版本（= 合并前状态）。
-            # 该目录本来就在下面被整块回退，这里只是让 merge 能继续走完。
-            if [ -n "${CONFLICTS}" ] &&
-               [ "$(printf '%s\n' "${CONFLICTS}" | grep -cv '^\.github/workflows/' || true)" = "0" ]; then
-              echo "冲突全在 .github/workflows，取 fork 版本继续合并"
-              for f in ${CONFLICTS}; do
-                if git cat-file -e "${BASE_SHA_EARLY}:${f}" 2>/dev/null; then
-                  git checkout "${BASE_SHA_EARLY}" -- "${f}"
-                else
-                  git rm -q -f -- "${f}"
-                fi
-              done
-              git add -A -- .github/workflows
-              git commit --no-edit
-              echo "merged=true(resolved .github/workflows)" >> "$GITHUB_OUTPUT"
-            elif [ "${CONFLICTS}" = "${UPDATE_SOURCE}" ]; then
-              git checkout --theirs -- "${UPDATE_SOURCE}"
-              sed -i 's#xibai6668/Android-AI-gateway#alarmedvine/Android-AI-gateway#g' "${UPDATE_SOURCE}"
-              if grep -q 'alarmedvine/Android-AI-gateway' "${UPDATE_SOURCE}" &&
-                 ! grep -q 'xibai6668/Android-AI-gateway' "${UPDATE_SOURCE}"; then
-                git add -- "${UPDATE_SOURCE}"
-                git commit --no-edit
-                echo "merged=true(resolved UpdateSource.kt)" >> "$GITHUB_OUTPUT"
-              else
-                echo "::error file=${UPDATE_SOURCE}::上游已改写更新源地址格式，无法自动重写，需人工处理"
-                git merge --abort || true
-                exit 1
-              fi
-            else
-              echo "::error::上游合并出现非预期冲突，需人工处理"
-              git merge --abort || true
-              exit 1
-            fi
+            RESOLVED=""
+            for f in ${CONFLICTS}; do
+              case "${f}" in
+                .github/workflows/*)
+                  if git cat-file -e "${BASE_SHA_EARLY}:${f}" 2>/dev/null; then
+                    git checkout "${BASE_SHA_EARLY}" -- "${f}"
+                  else
+                    git rm -q -f -- "${f}"
+                  fi
+                  RESOLVED="${RESOLVED} ${f}"
+                  ;;
+                "${GRADLE}")
+                  if python3 .github/ci/resolve_version_conflict.py "${f}"; then
+                    git add -- "${f}"
+                    RESOLVED="${RESOLVED} ${f}"
+                  else
+                    echo "::error file=${f}::版本号冲突块里混了非版本内容，无法自动化解，需人工处理"
+                    git merge --abort || true
+                    exit 1
+                  fi
+                  ;;
+                "${UPDATE_SOURCE}")
+                  git checkout --theirs -- "${f}"
+                  sed -i "s#${UPSTREAM_REPO}#${FORK_REPO}#g" "${f}"
+                  if grep -q "${FORK_REPO}" "${f}" && ! grep -q "${UPSTREAM_REPO}" "${f}"; then
+                    git add -- "${f}"
+                    RESOLVED="${RESOLVED} ${f}"
+                  else
+                    echo "::error file=${f}::上游已改写更新源地址格式，无法自动重写，需人工处理"
+                    git merge --abort || true
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  echo "::error file=${f}::上游合并出现非预期冲突，需人工处理"
+                  git merge --abort || true
+                  exit 1
+                  ;;
+              esac
+            done
+            git commit --no-edit
+            echo "merged=true(resolved:${RESOLVED})" >> "$GITHUB_OUTPUT"
+          fi
+
+          # 上游版本号若追平或超过 fork 的序列，说明两边编号撞上了：保留 fork 侧虽然合法
+          # （用户装的是 fork 的包），但意味着 fork 需要重新规划编号，这里只报警不阻塞。
+          UP_CODE="$(git show upstream/main:"${GRADLE}" | grep -m1 'versionCode' | sed -E 's/[^0-9]//g' || true)"
+          OUR_CODE="$(grep -m1 'versionCode' "${GRADLE}" | sed -E 's/[^0-9]//g' || true)"
+          if [ -n "${UP_CODE}" ] && [ -n "${OUR_CODE}" ] && [ "${UP_CODE}" -ge "${OUR_CODE}" ]; then
+            echo "::warning::上游 versionCode ${UP_CODE} 已追平/超过 fork 的 ${OUR_CODE}，fork 需要重新规划版本号序列"
           fi
 
           # GITHUB_TOKEN 没有 workflows 权限（官方「可用权限清单」里根本没有 workflows 这一项），
@@ -182,17 +208,27 @@ jobs:
             echo "need_release=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # 这一步曾经「成功」却什么都没发出去：gh 在 runner 里按 git remote 解析仓库，
+      # 而合并步骤 `git remote add upstream` 后 upstream 的 URL 以 .git 结尾、
+      # 排序也排在 origin 之后，gh 解析到了**上游**仓库 → 对上游没有 issues 写权限 →
+      # `GraphQL: Resource not accessible by integration (createIssue)`；
+      # 后面又挂了 `|| true`，于是步骤 exit 0、告警一次都没发出（11-30～12-01 连续三次）。
+      # 修法：所有 gh 调用显式带 --repo ${FORK_REPO}；失败不再静默吞掉。
       - name: 失败时开 issue 提醒
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -uo pipefail
           TITLE="上游自动同步失败（$(date -u +%Y-%m-%d)）"
-          if gh issue list --state open --search "in:title 上游自动同步失败" --json number --jq 'length' | grep -q '^0$'; then
-            gh issue create --title "$TITLE" \
-              --body "自动同步上游或判定发版时失败，请查看运行日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          OPEN="$(gh issue list --repo "${FORK_REPO}" --state open \
+                    --search "in:title 上游自动同步失败" --json number --jq 'length' || echo ERR)"
+          if [ "${OPEN}" = "0" ]; then
+            gh issue create --repo "${FORK_REPO}" --title "$TITLE" \
+              --body "自动同步上游或判定发版时失败，请查看运行日志：${{ github.server_url }}/${FORK_REPO}/actions/runs/${{ github.run_id }}" \
+              || echo "::warning::同步失败，但 issue 也建不出来（见上方 gh 报错），请手动查看本次 run"
           else
-            echo "已有未关闭的同步失败 issue，跳过创建"
+            echo "已有未关闭的同步失败 issue（count=${OPEN}），跳过创建"
           fi
 
   release:
@@ -327,15 +363,20 @@ jobs:
       # 同步 job 的成功不等于发出包：构建/测试/上传任何一步红都只体现在 run 列表里，
       # 2026-11-22 的工具链破坏就是这样静默失败了一整天（直到用户发现版本没更新）。
       # 这里补一条与同步失败同形的 issue 提醒，失败必须有留痕。
+      # 与上面同步 job 的同名步骤一样：gh 必须显式带 --repo，否则会解析到 upstream。
       - name: 失败时开 issue 提醒（构建/发版）
         if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -uo pipefail
           TITLE="自动构建/发版失败（$(date -u +%Y-%m-%d) v${{ needs.sync.outputs.version }}）"
-          if gh issue list --state open --search "in:title 自动构建/发版失败" --json number --jq 'length' | grep -q '^0$'; then
-            gh issue create --title "$TITLE" \
-              --body "同步已合并，但构建或发版失败（v${{ needs.sync.outputs.version }} 未发布），请查看运行日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || true
+          OPEN="$(gh issue list --repo "${FORK_REPO}" --state open \
+                    --search "in:title 自动构建/发版失败" --json number --jq 'length' || echo ERR)"
+          if [ "${OPEN}" = "0" ]; then
+            gh issue create --repo "${FORK_REPO}" --title "$TITLE" \
+              --body "同步已合并，但构建或发版失败（v${{ needs.sync.outputs.version }} 未发布），请查看运行日志：${{ github.server_url }}/${FORK_REPO}/actions/runs/${{ github.run_id }}" \
+              || echo "::warning::构建失败，但 issue 也建不出来（见上方 gh 报错），请手动查看本次 run"
           else
-            echo "已有未关闭的构建失败 issue，跳过创建"
+            echo "已有未关闭的构建失败 issue（count=${OPEN}），跳过创建"
           fi
