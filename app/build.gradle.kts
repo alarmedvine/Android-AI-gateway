@@ -34,9 +34,9 @@ android {
         applicationId = "dev.aigw.app"
         minSdk = 26
         targetSdk = 36
-        // 与上一版（238 / 2.38.8）区分开：同一版本号无法在真机上判断是否装上了新包。
-        versionCode = 239
-        versionName = "2.38.9"
+        // 与上一版（239 / 2.38.9）区分开：同一版本号无法在真机上判断是否装上了新包。
+        versionCode = 240
+        versionName = "2.38.10"
     }
 
     buildFeatures {
