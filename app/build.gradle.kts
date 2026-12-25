@@ -145,6 +145,11 @@ dependencies {
         exclude(group = "androidx.compose.material3", module = "material3-window-size-class")
     }
 
+    // MD3 风格按官方「源色 → 色板 → 颜色角色」生成配色：Material color utilities 的 KMP 移植（MIT）。
+    // miuix-ui 已把它作为运行时依赖带入（版本即 5.0.1），这里显式声明只是为了拿到编译期 API，
+    // 不引入新坐标、不增加最终包体积。
+    implementation("com.materialkolor:material-color-utilities:5.0.1")
+
     // 原本给 debug 变体用的 Compose 预览工具（ui-tooling）随 debug 变体一起移除：
     // 打进 release 包会增体积，也会把调试入口带进线上包。
     // 本地 JVM 上的 Android 单元测试：本仓没有 emulator，instrumented 测试跑不了，
